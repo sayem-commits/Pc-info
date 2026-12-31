@@ -1,0 +1,416 @@
+namespace task.manager
+
+/// Data shared with the Windows-only adapter. The window, state, rendering and app behavior are Blood.
+@repr(C) @derive(Copy)
+struct Snapshot {
+    cpu_percent: f64 = 0.0,
+    memory_total: u64 = 0,
+    memory_used: u64 = 0,
+    memory_available: u64 = 0,
+    disk_total: u64 = 0,
+    disk_used: u64 = 0,
+    network_rx: u64 = 0,
+    network_tx: u64 = 0,
+    uptime_seconds: u64 = 0,
+    process_count: u32 = 0,
+    thread_count: u32 = 0,
+    logical_cpus: u32 = 0,
+    cpu_mhz: u32 = 0,
+    cpu_temperature_c: f64 = 0.0,
+    temperature_available: u32 = 0,
+    reserved: u32 = 0,
+    computer_name: [u8; 64] = [0u8; 64],
+    os_name: [u8; 96] = [0u8; 96],
+    gpu_name: [u8; 96] = [0u8; 96],
+}
+
+@repr(C) @derive(Copy)
+struct ProcessInfo {
+    pid: u32 = 0,
+    parent_pid: u32 = 0,
+    thread_count: u32 = 0,
+    handle_count: u32 = 0,
+    working_set: u64 = 0,
+    private_bytes: u64 = 0,
+    cpu_percent: f64 = 0.0,
+    name_bytes: u32 = 0,
+    reserved: u32 = 0,
+    name: [u8; 64] = [0u8; 64],
+}
+
+extern service MonitorHost {
+    fn sample(mut out: Snapshot) -> i32 = "taskmon_sample"
+    fn process_count() -> u32 = "taskmon_process_count"
+    fn process_at(index: u32, mut out: ProcessInfo) -> i32 = "taskmon_process_at"
+    fn end_process(pid: u32) -> i32 = "taskmon_end_process"
+}
+
+@derive(Copy, Eq)
+enum Page { Processes, Performance, AppHistory, Startup, Users, Details, Services }
+
+@derive(Copy)
+struct State {
+    page: Page = .Processes
+    snapshot: Snapshot = Snapshot {}
+    paused: bool = false
+    timer_started: bool = false
+    refresh_error: bool = false
+    ended_pid: u32 = 0,
+}
+
+@derive(Copy, Eq)
+enum Msg {
+    Select(Page), Refresh, Tick, TogglePause, EndTask(u32),
+}
+
+priv const BG: ui.Color = ui.Color { r: 0.075, g: 0.082, b: 0.098, a: 1.0 }
+priv const PANEL: ui.Color = ui.Color { r: 0.105, g: 0.114, b: 0.137, a: 1.0 }
+priv const PANEL_HOVER: ui.Color = ui.Color { r: 0.145, g: 0.158, b: 0.188, a: 1.0 }
+priv const EDGE: ui.Color = ui.Color { r: 0.19, g: 0.205, b: 0.24, a: 1.0 }
+priv const TEXT: ui.Color = ui.Color { r: 0.94, g: 0.95, b: 0.97, a: 1.0 }
+priv const MUTED: ui.Color = ui.Color { r: 0.57, g: 0.60, b: 0.66, a: 1.0 }
+priv const BLUE: ui.Color = ui.Color { r: 0.31, g: 0.66, b: 0.98, a: 1.0 }
+priv const GREEN: ui.Color = ui.Color { r: 0.31, g: 0.78, b: 0.56, a: 1.0 }
+priv const ORANGE: ui.Color = ui.Color { r: 0.98, g: 0.66, b: 0.30, a: 1.0 }
+priv const RED: ui.Color = ui.Color { r: 0.94, g: 0.36, b: 0.38, a: 1.0 }
+
+priv fn text_style(mut v: ui.View<Msg>, size: f32, color: ui.Color, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+priv fn gb(bytes: u64) -> str {
+    "${bytes / 1073741824u64} GB"
+}
+
+priv fn decode_text(bytes: [u8]) -> str {
+    let n: u64 = 0u64
+    while n < bytes.len && bytes[n] != 0u8 { n += 1u64 }
+    try {
+        std.bytes.to_str(bytes[0u64..n])
+    } catch {
+        std.Malformed { .. } => "Unavailable"
+    }
+}
+
+priv fn metric_card(mut v: ui.View<Msg>, key: str, label: str, value: str, hint: str, fill: f32, color: ui.Color) {
+    let card_style = v.style(ui.Style {
+        bg: .Some(PANEL), border: .Some(EDGE), border_w: 1.0, radius: 12.0,
+        pad: ui.Insets.all(16.0), clip_children: true,
+    })
+    let label_style = text_style(mut v, 11.0, MUTED, ui.FACE_MEDIUM)
+    let value_style = text_style(mut v, 24.0, TEXT, ui.FACE_SEMIBOLD)
+    let hint_style = text_style(mut v, 10.5, MUTED, ui.FACE_REGULAR)
+    v.col(key, ui.Box { w: .Fill, gap: 8.0, style: card_style }) { mut v =>
+        v.text("label", label, label_style)
+        v.text("value", value, value_style)
+        v.text("hint", hint, hint_style)
+        ui.kit.progress_bar(mut v, "meter", fill, 240.0, .Dark)
+    }
+}
+
+priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, page: Page, selected: bool) {
+    let actual_bg: Option<ui.Color> = if selected { .Some(ui.Color { r: 0.13, g: 0.22, b: 0.34, a: 1.0 }) } else { .None }
+    let hover = v.style(ui.Style {
+        bg: actual_bg, hover_bg: .Some(PANEL_HOVER), radius: 8.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+    })
+    v.row(key, ui.Box { gap: 10.0, align: .Center, style: hover }) { mut v =>
+        v.on_click(.Select(page))
+        let icon_color = if selected { BLUE } else { MUTED }
+        let icon = text_style(mut v, 14.0, icon_color, ui.FACE_SEMIBOLD)
+        let label_id = text_style(mut v, 12.0, if selected { TEXT } else { MUTED }, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+        v.text("dot", "•", icon)
+        v.text("name", label, label_id)
+    }
+}
+
+priv fn table_header(mut v: ui.View<Msg>) {
+    let h = v.style(ui.Style { color: .Some(MUTED), font: ui.Font.sized(10.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(8.0, 8.0) })
+    v.row("header", ui.Box { gap: 8.0, style: h }) { mut v =>
+        v.text("process", "NAME", h)
+        v.spacer("spacer", 265.0, 1.0)
+        v.text("status", "STATUS", h)
+        v.spacer("s1", 30.0, 1.0)
+        v.text("cpu", "CPU", h)
+        v.spacer("s2", 24.0, 1.0)
+        v.text("memory", "MEMORY", h)
+        v.spacer("s3", 18.0, 1.0)
+        v.text("threads", "THREADS", h)
+        v.spacer("s4", 16.0, 1.0)
+    }
+}
+
+priv fn process_label(p: ProcessInfo) -> str {
+    let size = if p.name_bytes > 64u32 { 64u64 } else { p.name_bytes.to_u64() }
+    try {
+        std.bytes.to_str(p.name[0u64..size])
+    } catch {
+        std.Malformed { .. } => "Unknown process"
+    }
+}
+
+priv fn process_table(mut v: ui.View<Msg>, s: State, page_key: str) needs { MonitorHost } {
+    let card = v.style(ui.Style { bg: .Some(PANEL), border: .Some(EDGE), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(12.0), clip_children: true })
+    let count: u32 = MonitorHost.process_count()
+    v.col(page_key, ui.Box { w: .Fill, gap: 0.0, style: card }) { mut v =>
+        table_header(mut v)
+        let rows: u32 = if count > 18u32 { 18u32 } else { count }
+        for i in 0u32..rows {
+            let p = ProcessInfo {}
+            MonitorHost.process_at(i, mut p)
+            let row_style = v.style(ui.Style { hover_bg: .Some(PANEL_HOVER), pad: ui.Insets.xy(8.0, 7.0), radius: 6.0 })
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: row_style }) { mut v =>
+                let name_style = text_style(mut v, 11.0, TEXT, ui.FACE_MEDIUM)
+                let info_style = text_style(mut v, 10.5, MUTED, ui.FACE_REGULAR)
+                let cpu_color = if p.cpu_percent > 20.0 { ORANGE } else { BLUE }
+                let cpu_style = text_style(mut v, 10.5, cpu_color, ui.FACE_MEDIUM)
+                let name = process_label(p)
+                v.text("name", name, name_style)
+                v.spacer("a", 245.0, 1.0)
+                v.text("status", "Running", info_style)
+                v.spacer("b", 12.0, 1.0)
+                v.text("cpu", "${p.cpu_percent}%", cpu_style)
+                v.spacer("c", 16.0, 1.0)
+                v.text("memory", "${p.working_set / 1048576u64} MB", info_style)
+                v.spacer("d", 15.0, 1.0)
+                v.text("threads", "${p.thread_count}", info_style)
+                v.spacer("e", 12.0, 1.0)
+                v.button("end", "End task", .EndTask(p.pid))
+            }
+        }
+        if count == 0u32 {
+            let empty = text_style(mut v, 12.0, MUTED, ui.FACE_REGULAR)
+            v.text("empty", "Waiting for Windows process data…", empty)
+        }
+        let foot = text_style(mut v, 10.0, MUTED, ui.FACE_REGULAR)
+        v.text("foot", "Showing the ${rows} busiest processes · ${s.snapshot.process_count} total processes", foot)
+    }
+}
+
+priv fn process_page(mut v: ui.View<Msg>, s: State) needs { MonitorHost } {
+    let title = text_style(mut v, 21.0, TEXT, ui.FACE_SEMIBOLD)
+    let subtitle = text_style(mut v, 11.0, MUTED, ui.FACE_REGULAR)
+    let label = text_style(mut v, 10.0, MUTED, ui.FACE_MEDIUM)
+    v.col("process-page", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.col("heading", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("title", "Processes", title)
+                v.text("subtitle", "Live overview of apps and background activity", subtitle)
+            }
+            v.space()
+            v.button("refresh", "Refresh now", .Refresh)
+            v.button("pause", if s.paused { "Resume" } else { "Pause" }, .TogglePause)
+        }
+        v.row("summary", ui.Box { gap: 10.0 }) { mut v =>
+            metric_card(mut v, "cpu-card", "CPU", "${s.snapshot.cpu_percent}%", "${s.snapshot.logical_cpus} logical processors", (s.snapshot.cpu_percent / 100.0).to_f32(), BLUE)
+            metric_card(mut v, "ram-card", "MEMORY", gb(s.snapshot.memory_used), "${gb(s.snapshot.memory_total)} installed", (s.snapshot.memory_used.to_f64() / if s.snapshot.memory_total > 0u64 { s.snapshot.memory_total.to_f64() } else { 1.0 }).to_f32(), GREEN)
+            metric_card(mut v, "disk-card", "DISK", gb(s.snapshot.disk_used), "${gb(s.snapshot.disk_total)} system drive", (s.snapshot.disk_used.to_f64() / if s.snapshot.disk_total > 0u64 { s.snapshot.disk_total.to_f64() } else { 1.0 }).to_f32(), ORANGE)
+        }
+        if s.ended_pid > 0u32 {
+            v.text("end-result", "End task requested for PID ${s.ended_pid}", text_style(mut v, 10.0, GREEN, ui.FACE_REGULAR))
+        }
+        v.row("table-title", ui.Box { align: .Center }) { mut v =>
+            v.text("caption", "Active processes", label)
+            v.space()
+            v.text("sort", "Sorted by CPU · refreshes every second", subtitle)
+        }
+        process_table(mut v, s, "process-table")
+    }
+}
+
+priv fn performance_page(mut v: ui.View<Msg>, s: State) {
+    let heading = text_style(mut v, 21.0, TEXT, ui.FACE_SEMIBOLD)
+    let sub = text_style(mut v, 11.0, MUTED, ui.FACE_REGULAR)
+    let card = v.style(ui.Style { bg: .Some(PANEL), border: .Some(EDGE), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(16.0) })
+    v.col("performance", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        v.row("perf-head", ui.Box { align: .Center }) { mut v =>
+            v.col("title", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("heading", "Performance", heading)
+                v.text("sub", "System-wide utilization and hardware details", sub)
+            }
+            v.space()
+            v.button("refresh", "Refresh now", .Refresh)
+        }
+        v.row("cards1", ui.Box { gap: 12.0 }) {
+            mut v =>
+            metric_card(mut v, "pcpu", "CPU UTILIZATION", "${s.snapshot.cpu_percent}%", "${s.snapshot.logical_cpus} logical processors", (s.snapshot.cpu_percent / 100.0).to_f32(), BLUE)
+            metric_card(mut v, "pram", "MEMORY IN USE", "${gb(s.snapshot.memory_used)}", "${gb(s.snapshot.memory_available)} currently available", (s.snapshot.memory_used.to_f64() / if s.snapshot.memory_total > 0u64 { s.snapshot.memory_total.to_f64() } else { 1.0 }).to_f32(), GREEN)
+        }
+        v.row("cards2", ui.Box { gap: 12.0 }) { mut v =>
+            metric_card(mut v, "pdisk", "SYSTEM DRIVE", "${gb(s.snapshot.disk_used)} used", "${gb(s.snapshot.disk_total)} total capacity", (s.snapshot.disk_used.to_f64() / if s.snapshot.disk_total > 0u64 { s.snapshot.disk_total.to_f64() } else { 1.0 }).to_f32(), ORANGE)
+            metric_card(mut v, "pnet", "NETWORK I/O", "${s.snapshot.network_rx / 1048576u64} MB received by adapters", "${s.snapshot.network_tx / 1048576u64} MB sent by active adapters", 0.0, BLUE)
+        }
+        v.col("hardware", ui.Box { w: .Fill, gap: 11.0, style: card }) { mut v =>
+            v.text("hardware-title", "Hardware details", text_style(mut v, 13.0, TEXT, ui.FACE_SEMIBOLD))
+            v.row("processor", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("k", "Logical processors", text_style(mut v, 11.0, MUTED, ui.FACE_REGULAR))
+                v.space()
+                v.text("v", "${s.snapshot.logical_cpus}", text_style(mut v, 11.0, TEXT, ui.FACE_MEDIUM))
+            }
+            v.row("threads", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("k", "Active threads", text_style(mut v, 11.0, MUTED, ui.FACE_REGULAR))
+                v.space()
+                v.text("v", "${s.snapshot.thread_count}", text_style(mut v, 11.0, TEXT, ui.FACE_MEDIUM))
+            }
+            v.row("gpu", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("k", "Graphics adapter", text_style(mut v, 11.0, MUTED, ui.FACE_REGULAR))
+                v.space()
+                v.text("v", decode_text(s.snapshot.gpu_name), text_style(mut v, 11.0, TEXT, ui.FACE_MEDIUM))
+            }
+            v.row("temp", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("k", "CPU temperature", text_style(mut v, 11.0, MUTED, ui.FACE_REGULAR))
+                v.space()
+                v.text("v", "Not exposed by standard Windows counters", text_style(mut v, 11.0, ORANGE, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+priv fn info_page(mut v: ui.View<Msg>, s: State, title: str, explanation: str, page: Page) needs { MonitorHost } {
+    let h = text_style(mut v, 21.0, TEXT, ui.FACE_SEMIBOLD)
+    let small = text_style(mut v, 11.0, MUTED, ui.FACE_REGULAR)
+    let card = v.style(ui.Style { bg: .Some(PANEL), border: .Some(EDGE), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(18.0), gap: 10.0 })
+    v.col("info-page", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            v.text("heading", title, h)
+            v.space()
+            v.button("refresh", "Refresh", .Refresh)
+        }
+        v.col("info-card", ui.Box { w: .Fill, style: card }) { mut v =>
+            v.text("desc", explanation, small)
+            v.row("computer", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("k", "Computer", small); v.space()
+                v.text("v", decode_text(s.snapshot.computer_name), text_style(mut v, 11.0, TEXT, ui.FACE_MEDIUM))
+            }
+            v.row("os", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("k", "Operating system", small); v.space()
+                v.text("v", decode_text(s.snapshot.os_name), text_style(mut v, 11.0, TEXT, ui.FACE_MEDIUM))
+            }
+            v.row("uptime", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("k", "System uptime", small); v.space()
+                v.text("v", "${s.snapshot.uptime_seconds / 3600u64} hours", text_style(mut v, 11.0, TEXT, ui.FACE_MEDIUM))
+            }
+            v.row("counts", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("k", "Processes · threads", small); v.space()
+                v.text("v", "${s.snapshot.process_count} · ${s.snapshot.thread_count}", text_style(mut v, 11.0, TEXT, ui.FACE_MEDIUM))
+            }
+        }
+        if page is .Details {
+            process_table(mut v, s, "details-processes")
+        } else if page is .AppHistory {
+            v.col("history-note", ui.Box { style: card }) { mut v =>
+                v.text("note", "App usage history is maintained by Windows separately. This build reports live system totals and per-process CPU and memory; it does not invent historical app data.", small)
+            }
+        } else if page is .Startup {
+            v.col("startup-note", ui.Box { style: card }) { mut v =>
+                v.text("note", "Startup entries are not read or changed by this build. Startup configuration is left untouched.", small)
+            }
+        } else if page is .Services {
+            v.col("services-note", ui.Box { style: card }) { mut v =>
+                v.text("note", "Service inventory and service control are not enabled in this build. No services are modified.", small)
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    provide { MonitorHost } {
+    let root_style = v.style(ui.Style { bg: .Some(BG), pad: ui.Insets.all(0.0) })
+    let side_style = v.style(ui.Style { bg: .Some(ui.Color { r: 0.09, g: 0.098, b: 0.117, a: 1.0 }), pad: ui.Insets.xy(14.0, 18.0), border: .Some(EDGE), border_w: 1.0 })
+    let title = text_style(mut v, 15.0, TEXT, ui.FACE_SEMIBOLD)
+    let muted = text_style(mut v, 10.0, MUTED, ui.FACE_REGULAR)
+    let main_style = v.style(ui.Style { pad: ui.Insets.xy(24.0, 18.0) })
+    v.row("shell", ui.Box { w: .Fill, h: .Fill, style: root_style }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(224.0), h: .Fill, gap: 8.0, style: side_style }) { mut v =>
+            v.row("brand", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(5.0, 3.0) }) { mut v =>
+                v.text("logo", "▦", text_style(mut v, 20.0, BLUE, ui.FACE_SEMIBOLD))
+                v.col("brand-name", ui.Box { gap: 1.0 }) { mut v =>
+                    v.text("name", "Task Manager", title)
+                    v.text("edition", "BLOOD · WINDOWS", muted)
+                }
+            }
+            v.spacer("gap", 18.0, 12.0)
+            nav_item(mut v, "nav-processes", "Processes", .Processes, s.page is .Processes)
+            nav_item(mut v, "nav-performance", "Performance", .Performance, s.page is .Performance)
+            nav_item(mut v, "nav-history", "App history", .AppHistory, s.page is .AppHistory)
+            nav_item(mut v, "nav-startup", "Startup apps", .Startup, s.page is .Startup)
+            nav_item(mut v, "nav-users", "Users", .Users, s.page is .Users)
+            nav_item(mut v, "nav-details", "Details", .Details, s.page is .Details)
+            nav_item(mut v, "nav-services", "Services", .Services, s.page is .Services)
+            v.space()
+            v.col("device", ui.Box { gap: 6.0, pad: ui.Insets.xy(8.0, 10.0) }) { mut v =>
+                v.text("pc", decode_text(s.snapshot.computer_name), text_style(mut v, 10.5, TEXT, ui.FACE_MEDIUM))
+                v.text("live", if s.paused { "Updates paused" } else if s.timer_started { "Live · 1 second" } else { "Ready to monitor" }, muted)
+            }
+        }
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: main_style }) { mut v =>
+            v.row("toolbar", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+                v.text("win", "Windows 11  /  System monitor", muted)
+                v.space()
+                v.text("health", if s.refresh_error { "Metrics error" } else if s.paused { "Paused" } else if s.timer_started { "Live" } else { "Ready · refresh to start" }, text_style(mut v, 10.0, if s.refresh_error { RED } else if s.paused { ORANGE } else if s.timer_started { GREEN } else { MUTED }, ui.FACE_MEDIUM))
+                v.text("cpu-chip", "CPU  ${s.snapshot.cpu_percent}%", text_style(mut v, 10.0, BLUE, ui.FACE_MEDIUM))
+                v.text("memory-chip", "RAM  ${if s.snapshot.memory_total > 0u64 { s.snapshot.memory_used.to_f64() * 100.0 / s.snapshot.memory_total.to_f64() } else { 0.0 }}%", text_style(mut v, 10.0, GREEN, ui.FACE_MEDIUM))
+                v.button("refresh-top", "↻", .Refresh)
+            }
+            v.scroll("page-scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                match s.page {
+                    .Processes => process_page(mut v, s)
+                    .Performance => performance_page(mut v, s)
+                    .AppHistory => info_page(mut v, s, "App history", "Usage statistics and resource totals for this session.", .AppHistory)
+                    .Startup => info_page(mut v, s, "Startup apps", "Startup inventory is intentionally read-only and not yet implemented.", .Startup)
+                    .Users => info_page(mut v, s, "Users", "Current Windows session and whole-system activity.", .Users)
+                    .Details => info_page(mut v, s, "Details", "Process identifiers, working set, threads and CPU activity.", .Details)
+                    .Services => info_page(mut v, s, "Services", "Service inventory is not enabled in this build.", .Services)
+                }
+            }
+        }
+    }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    provide { MonitorHost } {
+    match move msg {
+        .Select(page) => { s.page = page; refresh(mut s, mut cmds) }
+        .Refresh => refresh(mut s, mut cmds)
+        .Tick => {
+            if !s.paused {
+                let result = MonitorHost.sample(mut s.snapshot)
+                s.refresh_error = result != 0
+                ui.Cmds.after(mut cmds, std.time.seconds(1i64), .Tick)
+            }
+        }
+        .TogglePause => {
+            s.paused = !s.paused
+            if !s.paused {
+                refresh(mut s, mut cmds)
+                ui.Cmds.after(mut cmds, std.time.seconds(1i64), .Tick)
+            }
+        }
+        .EndTask(pid) => {
+            if MonitorHost.end_process(pid) == 0 { s.ended_pid = pid }
+            refresh(mut s, mut cmds)
+        }
+    }
+    move cmds
+    }
+}
+
+priv fn refresh(mut s: State, mut cmds: ui.Cmds<Msg>) needs { MonitorHost } {
+    if !s.paused {
+        let result = MonitorHost.sample(mut s.snapshot)
+        s.refresh_error = result != 0
+    }
+    if !s.timer_started && !s.paused {
+        s.timer_started = true
+        ui.Cmds.after(mut cmds, std.time.seconds(1i64), .Tick)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, MonitorHost } {
+        let initial = Snapshot {}
+        MonitorHost.sample(mut initial)
+        ui.run("Task Manager", 1220.0, 780.0, State { snapshot: initial }, draw, on)
+    }
+}

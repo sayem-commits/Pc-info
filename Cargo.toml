@@ -1,0 +1,10 @@
+[package]
+name = "pc-info"
+version = "0.1.0"
+edition = "2021"
+description = "A real-time, macOS-inspired system monitor built with Rust"
+license = "MIT"
+
+[[bin]]
+name = "pc-info"
+path = "src/main.rs"
